@@ -1,0 +1,115 @@
+import re
+import warnings
+import requests
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import matplotlib.dates as mdates
+from pathlib import Path
+from bs4 import BeautifulSoup
+from scipy import stats
+from collections import defaultdict
+
+warnings.filterwarnings("ignore")
+
+N_YEARS = 2
+
+# =====================================================
+# 1. CARBON INTENSITY — fitxers locals pickle
+# =====================================================
+
+print("=" * 55)
+print("1/2  Carregant dades de Carbon Intensity...")
+print("=" * 55)
+
+path = Path("/data/cms/scratch/cpu_freq/redata_watnnet/historico_wattnet")
+files_ci = sorted(path.rglob("footprint_life-cycle*.pkl"))
+print(f"Fitxers trobats: {len(files_ci)}")
+
+series_list = []
+for f in files_ci:
+    try:
+        s = pd.read_pickle(f)
+        series_list.append(s)
+        print(f"  ✓ {f.name}  →  {len(s):,} registres  [{s.index.min()} – {s.index.max()}]")
+    except Exception as e:
+        print(f"  ✗ {f.name}: {e}")
+
+carbon = pd.concat(series_list).sort_index()
+carbon = carbon[~carbon.index.duplicated(keep="first")]
+
+cutoff_utc = pd.Timestamp.now(tz="UTC") - pd.DateOffset(years=N_YEARS)
+carbon = carbon[carbon.index >= cutoff_utc]
+print(f"Registres darrers {N_YEARS} anys: {len(carbon):,}")
+
+carbon_local = carbon.tz_convert("Europe/Madrid")
+hourly_ci = carbon_local.resample("h").mean()
+hourly_ci.index = hourly_ci.index.tz_localize(None)
+hourly_ci.name = "carbon"
+
+# Eliminar dies parcials
+cutoff_full = hourly_ci.index.normalize().min() + pd.Timedelta(days=1)
+hourly_ci = hourly_ci[hourly_ci.index >= cutoff_full]
+hourly_ci = hourly_ci[~hourly_ci.index.duplicated(keep="first")]
+
+print(f"Hores CI: {len(hourly_ci):,}  |  Rang: {hourly_ci.index.min()} → {hourly_ci.index.max()}")
+
+# =====================================================
+# 2. CONSTRUIR DATAFRAME
+# =====================================================
+
+print("\n" + "=" * 55)
+print("2/2  Preparant dades per al heatmap...")
+print("=" * 55)
+
+df = hourly_ci.to_frame()
+df["hour"]  = df.index.hour
+df["month"] = df.index.month
+
+print(f"Hores totals: {len(df):,}")
+print(f"Rang: {df.index.min()} → {df.index.max()}")
+
+# Diagnòstic NaN
+pivot = df.pivot_table(values="carbon", index="hour", columns="month", aggfunc="median")
+n_nan = pivot.isna().sum().sum()
+if n_nan > 0:
+    print(f"\n⚠️  Hi ha {n_nan} cel·les NaN al pivot")
+else:
+    print("\n✓ Pivot sense NaN — heatmap complet.")
+
+# =====================================================
+# 3. HEATMAP
+# =====================================================
+
+plt.style.use("seaborn-v0_8-whitegrid")
+fig, ax = plt.subplots(figsize=(10, 7))
+
+vmin = np.nanpercentile(pivot.values, 5)
+vmax = np.nanpercentile(pivot.values, 95)
+
+im = ax.imshow(pivot, aspect="auto", cmap="RdYlGn_r", origin="upper",
+               vmin=vmin, vmax=vmax)
+
+ax.set_xlabel("Mes", fontsize=11)
+ax.set_ylabel("Hora del dia", fontsize=11)
+ax.set_title(
+    f"Mediana de la Carbon Intensity (gCO₂eq/kWh)\nhora × mes · Darrers {N_YEARS} anys · Espanya",
+    fontsize=13, fontweight="bold"
+)
+
+ax.set_xticks(range(len(pivot.columns)))
+ax.set_xticklabels([
+    ["Gen","Feb","Mar","Abr","Mai","Jun","Jul","Ago","Set","Oct","Nov","Des"][m-1]
+    for m in pivot.columns
+], fontsize=9)
+
+ax.set_yticks(range(0, 24, 3))
+ax.set_yticklabels([f"{h:02d}h" for h in range(0, 24, 3)], fontsize=9)
+
+cbar = fig.colorbar(im, ax=ax, shrink=0.85, pad=0.02)
+cbar.set_label("gCO₂eq/kWh", fontsize=10)
+
+plt.tight_layout()
+plt.savefig("heatmap_carbon_intensity_hora_mes.png", dpi=150, bbox_inches="tight")
+plt.show()
+print("\nGràfica guardada: heatmap_carbon_intensity_hora_mes.png")
